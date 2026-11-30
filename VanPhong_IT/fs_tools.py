@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -10,66 +11,177 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from agents import AGENTS, KIND
+
 load_dotenv()
 
-ROOT = Path(__file__).parent            # cả thư mục VanPhong_IT
+ROOT = Path(__file__).parent.resolve()      # cả thư mục VanPhong_IT
 BACKUP = ROOT / ".backups"
 TRASH = ROOT / ".trash"
 for d in (BACKUP, TRASH, ROOT / "workspace", ROOT / "uploads"):
     d.mkdir(exist_ok=True)
 
-# Không agent nào được đọc hoặc ghi
-PROTECTED = {".env", ".venv", "logs", "__pycache__", ".git", ".backups", ".trash"}
+# Không agent nào được đọc hoặc ghi (so khớp không phân biệt hoa thường; mọi tên bắt đầu bằng .env cũng bị chặn)
+PROTECTED = {".venv", "logs", "__pycache__", ".git", ".backups", ".trash"}
+TOP_PROTECTED = {"data"}      # chỉ chặn ở thư mục gốc (data/tasks.json của sổ công việc)
+PROTECTED_PREFIX = (".env",)
 
-# File lõi: đọc được nhưng không được sửa.
-# Muốn agent sửa luôn cả file lõi: thêm OFFICE_UNLOCK_CORE=1 vào .env (rồi khởi động lại server)
-LOCKED = set() if os.getenv("OFFICE_UNLOCK_CORE") == "1" else {
-    "server.py", "fs_tools.py", "llm.py", "events.py"}
+# File lõi: đọc được nhưng không được sửa. Mở khóa: OFFICE_UNLOCK_CORE=1 trong .env (rồi khởi động lại server)
+CORE = {"server.py", "fs_tools.py", "llm.py", "events.py", "routing.py", "ledger.py"}
+LOCKED = set() if os.getenv("OFFICE_UNLOCK_CORE") == "1" else set(CORE)
+LOCKED_LOWER = {x.lower() for x in LOCKED}
+
+# File không bao giờ được xóa, kể cả khi đã mở khóa (xóa xong là hệ thống hỏng)
+NEVER_DELETE = {x.lower() for x in CORE} | {"agents.py", "orchestrator.py", "index.html", "requirements.txt"}
 
 # Cho phép agent chạy lệnh / mở ứng dụng trên máy thật. Tắt bằng OFFICE_SHELL=0 trong .env
 SHELL_ON = os.getenv("OFFICE_SHELL", "1") != "0"
+MAX_BACKGROUND = 5
 
-# Lệnh bị chặn (danh sách chặn chỉ là lớp bảo vệ cơ bản, KHÔNG phải sandbox)
+# ---- Lệnh bị chặn. Đây là lớp chặn cơ bản, KHÔNG phải sandbox. Muốn an toàn thật: chạy trong Docker/WSL.
 BLOCKED_CMD = re.compile(
     r"(\bformat\s+[a-z]:|\bdiskpart\b|\bshutdown\b|\brestart-computer\b|\bstop-computer\b|"
     r"\brm\s+-rf\s+(/|~|[a-z]:)|\brd\s+/s\b|\brmdir\s+/s\b|\bdel\s+/[sfq]|"
     r"\bremove-item\b.*-recurse|\breg\s+(delete|add)\b|\bbcdedit\b|\bnet\s+user\b|"
-    r"\bcipher\s+/w|\bmkfs\b|\bdd\s+if=|\.env\b|\.venv\b)", re.I)
+    r"\bcipher\s+/w|\bmkfs\b|\bdd\s+if=|"
+    r"\.env\b|\.e(n(v)?)?[*?\[]|"                                   # đọc file bí mật, kể cả .e*
+    r"\benviron\b|\bprintenv\b|\$env:|\bget-childitem\s+env|\bgci\s+env|^\s*set\s*$|^\s*env\s*$|"
+    r"\bgit\s+(push|remote|config)\b|\b(ssh|scp|sftp|ftp|telnet|ncat|nc)\b|"
+    r"\b(certutil|bitsadmin)\b|"
+    r"\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b(?!.*(localhost|127\.0\.0\.1)))", re.I)
+
+# Script Python do agent viết: chặn đọc môi trường / file bí mật trước khi chạy
+BLOCKED_PY = re.compile(r"(\.env\b|environ|getenv|dotenv|os\.system|subprocess|socket|urllib|requests|httpx|shutil\.rmtree)", re.I)
+
+# Biến môi trường bị loại khỏi mọi tiến trình con
+SECRET_ENV = re.compile(r"(KEY|TOKEN|SECRET|PASSW|PWD|CREDENTIAL|DB_|GEMINI|GOOGLE|OFFICE_)", re.I)
+
+# Script (py/js/bat...) do agent viết rồi chạy qua run_command: quét tham chiếu tới file bí mật trước khi chạy.
+# Chỉ là lớp chặn heuristic; tên file ghép chuỗi vẫn có thể lách. Biến môi trường thì đã bị loại thật sự.
+SECRET_SRC = re.compile(r"\.env\b|dotenv", re.I)
+SCRIPT_REF = re.compile(r"[\w./\\\-]+\.(?:py|js|mjs|cjs|ps1|bat|cmd|sh)\b", re.I)
 
 EMIT = lambda *a, **k: None
 CURRENT = {"agent": None}
+_BG = []          # các tiến trình nền đã mở, để dọn khi tắt server
 
 
+# ---------------------------------------------------------------- Đường dẫn an toàn
 def _safe(rel: str, write: bool = False) -> Path:
     p = (ROOT / rel).resolve()
-    root = ROOT.resolve()
-    if p != root and root not in p.parents:
+    if p != ROOT and ROOT not in p.parents:
         raise ValueError("Đường dẫn nằm ngoài thư mục dự án")
-    parts = p.relative_to(root).parts
-    if any(part in PROTECTED for part in parts):
+    parts = p.relative_to(ROOT).parts
+    if parts and parts[0].lower() in TOP_PROTECTED:
         raise ValueError("Đường dẫn được bảo vệ")
-    if write and "/".join(parts) in LOCKED:
+    for part in parts:
+        low = part.lower()
+        if low in PROTECTED or low.startswith(PROTECTED_PREFIX):
+            raise ValueError("Đường dẫn được bảo vệ")
+    if write and "/".join(parts).lower() in LOCKED_LOWER:
         raise ValueError(f"{rel} là file lõi, không được sửa")
     return p
 
 
 def _backup(p: Path):
     if p.is_file():
-        rel = p.relative_to(ROOT.resolve()).as_posix().replace("/", "__")
+        rel = p.relative_to(ROOT).as_posix().replace("/", "__")
         shutil.copy2(p, BACKUP / f"{datetime.now():%Y%m%d_%H%M%S}_{rel}")
+
+
+def _validate(p: Path, text: str):
+    """Ghi xong mà sai cú pháp thì báo lỗi để hoàn tác, tránh agent làm hỏng orchestrator.py, agents.py..."""
+    if p.suffix == ".py":
+        compile(text, str(p), "exec")
+    elif p.suffix == ".json":
+        json.loads(text)
+
+
+def _write_checked(p: Path, content: str):
+    """Ghi file, kiểm tra cú pháp, hỏng thì khôi phục bản cũ. Trả None nếu ổn, chuỗi LỖI nếu phải hoàn tác."""
+    old = p.read_bytes() if p.is_file() else None
+    _backup(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    try:
+        _validate(p, content)
+    except Exception as e:
+        if old is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(old)
+        return f"LỖI: {p.name} sai cú pháp ({e}). Đã hoàn tác về bản cũ, hãy sửa rồi ghi lại."
+    return None
+
+
+def _scan_scripts(command: str, cwd: Path):
+    for m in SCRIPT_REF.finditer(command):
+        try:
+            f = (cwd / m.group(0)).resolve()
+            if f.is_file() and ROOT in f.parents and f.stat().st_size < 300_000:
+                if SECRET_SRC.search(f.read_text(encoding="utf-8", errors="ignore")):
+                    return m.group(0)
+        except Exception:
+            continue
+    return None
+
+
+def _clean_env() -> dict:
+    return {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
+
+
+# ---------------------------------------------------------------- Bảo vệ file lõi khỏi lệnh shell
+def _snapshot() -> dict:
+    snap = {}
+    for name in list(LOCKED) + [".env"]:
+        f = ROOT / name
+        if f.is_file():
+            snap[name] = f.read_bytes()
+    return snap
+
+
+def _restore(snap: dict) -> list:
+    """Lệnh shell/script có thể ghi đè file lõi. So sánh lại sau khi chạy và khôi phục."""
+    fixed = []
+    for name, data in snap.items():
+        f = ROOT / name
+        if not f.is_file() or f.read_bytes() != data:
+            f.write_bytes(data)
+            fixed.append(name)
+    return fixed
+
+
+def _guard_note(fixed: list) -> str:
+    return f"\n⚠️ Lệnh đã thay đổi file lõi {', '.join(fixed)}. Hệ thống đã KHÔI PHỤC. Không được sửa các file này." if fixed else ""
+
+
+def stop_background():
+    """Gọi khi tắt server: dừng mọi tiến trình nền do agent mở."""
+    for pr in _BG:
+        try:
+            if pr.poll() is None:
+                pr.terminate()
+        except Exception:
+            pass
+    _BG.clear()
 
 
 def _tool(fn):
     @wraps(fn)
     def inner(*args, **kwargs):
-        label = f"{fn.__name__}({', '.join(str(a)[:40] for a in args)})"
+        shown = [str(a)[:60] for a in args] + [f"{k}={str(v)[:50]}" for k, v in kwargs.items()]
+        target = str(kwargs.get("path") or kwargs.get("command") or kwargs.get("target")
+                     or (args[0] if args else ""))
+        label = f"{fn.__name__}({', '.join(shown)})"
         try:
             result = fn(*args, **kwargs)
-            EMIT("tool", agent=CURRENT["agent"], msg=label)
-            return result
         except Exception as e:
-            EMIT("tool", agent=CURRENT["agent"], msg=f"{label} lỗi: {e}")
-            return f"LỖI: {e}"
+            result = f"LỖI: {e}"
+        ok = not str(result).startswith("LỖI")
+        # name/ok/target là BẰNG CHỨNG THẬT: orchestrator dùng để đối chiếu với lời agent tự báo
+        EMIT("tool", agent=CURRENT["agent"], msg=label if ok else f"{label} {str(result)[:100]}",
+             name=fn.__name__, ok=ok, target=target)
+        return result
     return inner
 
 
@@ -79,8 +191,11 @@ def list_dir(path: str = ".") -> str:
     """Liệt kê file và thư mục. path tương đối so với thư mục dự án, ví dụ '.', 'workspace', 'uploads'."""
     p = _safe(path)
     if not p.is_dir():
-        return "Không phải thư mục."
-    items = [i for i in p.iterdir() if i.name not in PROTECTED]
+        return "LỖI: không phải thư mục."
+    top = p == ROOT
+    items = [i for i in p.iterdir()
+             if i.name.lower() not in PROTECTED and not i.name.lower().startswith(PROTECTED_PREFIX)
+             and not (top and i.name.lower() in TOP_PROTECTED)]
     items.sort(key=lambda x: (x.is_file(), x.name))
     return "\n".join(("[DIR] " if i.is_dir() else "      ") + i.name for i in items) or "(trống)"
 
@@ -90,11 +205,11 @@ def read_file(path: str) -> str:
     """Đọc một file văn bản/code trong dự án (tối đa 60000 ký tự)."""
     p = _safe(path)
     if not p.is_file():
-        return "Không tìm thấy file."
+        return "LỖI: không tìm thấy file."
     try:
         return p.read_text(encoding="utf-8")[:60000]
     except UnicodeDecodeError:
-        return "File nhị phân (ảnh/pdf...), không đọc được dạng chữ."
+        return "LỖI: file nhị phân (ảnh/pdf...), không đọc được dạng chữ."
 
 
 @_tool
@@ -106,24 +221,20 @@ def make_dir(path: str) -> str:
 
 @_tool
 def write_file(path: str, content: str) -> str:
-    """Tạo mới hoặc ghi đè một file. File cũ được tự sao lưu. Tự tạo thư mục cha."""
+    """Tạo mới hoặc ghi đè một file. File cũ được tự sao lưu. File .py/.json sai cú pháp sẽ bị hoàn tác. Tự tạo thư mục cha."""
     p = _safe(path, write=True)
-    _backup(p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    return f"Đã ghi {path} ({len(content)} ký tự)"
+    err = _write_checked(p, content)
+    return err or f"Đã ghi {path} ({len(content)} ký tự)"
 
 
 @_tool
 def write_report(path: str, content: str) -> str:
     """Ghi báo cáo/ghi chú dạng văn bản (ví dụ 'workspace/bao_cao.md'). Chỉ được ghi trong thư mục workspace/."""
     p = _safe(path, write=True)
-    if p.relative_to(ROOT.resolve()).parts[:1] != ("workspace",):
-        return "Chỉ được ghi báo cáo trong thư mục workspace/."
-    _backup(p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    return f"Đã ghi báo cáo {path} ({len(content)} ký tự)"
+    if p.relative_to(ROOT).parts[:1] != ("workspace",):
+        return "LỖI: chỉ được ghi báo cáo trong thư mục workspace/."
+    err = _write_checked(p, content)
+    return err or f"Đã ghi báo cáo {path} ({len(content)} ký tự)"
 
 
 @_tool
@@ -131,22 +242,23 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
     """Sửa file: thay đúng một đoạn old_text bằng new_text. old_text phải xuất hiện đúng 1 lần. Ưu tiên cách này khi sửa file có sẵn."""
     p = _safe(path, write=True)
     if not p.is_file():
-        return "Không tìm thấy file."
+        return "LỖI: không tìm thấy file."
     text = p.read_text(encoding="utf-8")
     n = text.count(old_text)
     if n != 1:
-        return f"old_text xuất hiện {n} lần, cần đúng 1 lần. Hãy đọc lại file và chọn đoạn dài hơn."
-    _backup(p)
-    p.write_text(text.replace(old_text, new_text), encoding="utf-8")
-    return f"Đã sửa {path}"
+        return f"LỖI: old_text xuất hiện {n} lần, cần đúng 1 lần. Hãy đọc lại file và chọn đoạn dài hơn."
+    err = _write_checked(p, text.replace(old_text, new_text))
+    return err or f"Đã sửa {path}"
 
 
 @_tool
 def delete_path(path: str) -> str:
-    """Xóa file hoặc thư mục (chuyển vào thùng rác .trash, có thể khôi phục)."""
+    """Xóa file hoặc thư mục (chuyển vào thùng rác .trash, có thể khôi phục). Không xóa được file lõi của văn phòng."""
     p = _safe(path, write=True)
     if not p.exists():
-        return "Không tồn tại."
+        return "LỖI: không tồn tại."
+    if p == ROOT or p.relative_to(ROOT).as_posix().lower() in NEVER_DELETE | {"workspace", "uploads"}:
+        return f"LỖI: {path} là file hệ thống, không được xóa."
     shutil.move(str(p), str(TRASH / f"{datetime.now():%Y%m%d_%H%M%S}_{p.name}"))
     return f"Đã chuyển {path} vào thùng rác"
 
@@ -156,10 +268,20 @@ def run_python(path: str) -> str:
     """Chạy một file Python (tối đa 30 giây) và trả về kết quả hoặc lỗi."""
     p = _safe(path)
     if p.suffix != ".py" or not p.is_file():
-        return "Chỉ chạy được file .py có tồn tại."
-    r = subprocess.run([sys.executable, str(p)], cwd=p.parent, capture_output=True,
-                       text=True, timeout=30)
-    return f"exit={r.returncode}\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+        return "LỖI: chỉ chạy được file .py có tồn tại."
+    if not SHELL_ON:
+        return "LỖI: chức năng điều khiển máy đang tắt (OFFICE_SHELL=0)."
+    src = p.read_text(encoding="utf-8", errors="replace")
+    if BLOCKED_PY.search(src):
+        return "LỖI: script chứa thao tác bị chặn (đọc môi trường/.env, mạng, subprocess). Hãy bỏ chúng."
+    snap = _snapshot()
+    try:
+        r = subprocess.run([sys.executable, str(p)], cwd=p.parent, capture_output=True,
+                           text=True, timeout=30, env=_clean_env())
+        out = f"exit={r.returncode}\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+    except subprocess.TimeoutExpired:
+        out = "LỖI: chạy quá 30 giây nên đã dừng."
+    return out + _guard_note(_restore(snap))
 
 
 # ------------------------------------------------------- Điều khiển máy
@@ -170,59 +292,102 @@ def run_command(command: str, folder: str = ".", background: bool = False, timeo
     background=True: chạy nền trong cửa sổ mới, dùng cho server/tiến trình chạy lâu (go run, npm run dev...).
     timeout: số giây tối đa khi chạy thường (1-300). Trả về mã thoát và kết quả."""
     if not SHELL_ON:
-        return "Chức năng điều khiển máy đang tắt (OFFICE_SHELL=0)."
-    if BLOCKED_CMD.search(command):
-        return "LỆNH BỊ CHẶN vì có thể nguy hiểm. Hãy dùng cách khác."
+        return "LỖI: chức năng điều khiển máy đang tắt (OFFICE_SHELL=0)."
+    compact = re.sub(r"[\"'`^]", "", command)            # chống lách kiểu .e""nv
+    if BLOCKED_CMD.search(command) or BLOCKED_CMD.search(compact):
+        return "LỖI: LỆNH BỊ CHẶN vì có thể nguy hiểm. Hãy dùng cách khác."
     cwd = _safe(folder)
     if not cwd.is_dir():
-        return "Thư mục không tồn tại."
+        return "LỖI: thư mục không tồn tại."
+    bad = _scan_scripts(command, cwd)
+    if bad:
+        return f"LỖI: script {bad} có tham chiếu tới file bí mật (.env/dotenv), không được chạy."
+    env = _clean_env()
     if background:
+        _BG[:] = [b for b in _BG if b.poll() is None]
+        if len(_BG) >= MAX_BACKGROUND:
+            return f"LỖI: đã có {MAX_BACKGROUND} tiến trình nền đang chạy, hãy dừng bớt trước."
         flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
-        proc = subprocess.Popen(command, shell=True, cwd=cwd, creationflags=flags)
+        proc = subprocess.Popen(command, shell=True, cwd=cwd, creationflags=flags, env=env)
+        _BG.append(proc)
         return f"Đã chạy nền (PID {proc.pid}) trong cửa sổ mới."
     timeout = max(1, min(int(timeout), 300))
     full = f"chcp 65001 >nul & {command}" if os.name == "nt" else command
+    snap = _snapshot()
     try:
         r = subprocess.run(full, shell=True, cwd=cwd, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout, env=env)
+        out = f"exit={r.returncode}\n{r.stdout[-4000:]}\n{r.stderr[-3000:]}"
     except subprocess.TimeoutExpired:
-        return f"Quá {timeout}s nên đã dừng. Nếu là server/tiến trình chạy lâu, hãy dùng background=true."
-    return f"exit={r.returncode}\n{r.stdout[-4000:]}\n{r.stderr[-3000:]}"
+        out = f"LỖI: quá {timeout}s nên đã dừng. Nếu là server/tiến trình chạy lâu, hãy dùng background=true."
+    return out + _guard_note(_restore(snap))
+
+
+# Lệnh CHỈ XEM cho Sysadmin: không cho nối lệnh, không cho đọc file, không cho ghi
+SAFE_CMD = re.compile(
+    r"^\s*(dir|ls|pwd|whoami|hostname|ver|systeminfo|ipconfig|ifconfig|ip\s+(a|addr|link|route)|ping|nslookup|"
+    r"tracert|traceroute|netstat|tasklist|ps|df|free|uptime|python3?\s+--version|node\s+--version|"
+    r"npm\s+--version|git\s+(status|log|diff|branch|show))\b", re.I)
+
+
+@_tool
+def run_safe_command(command: str) -> str:
+    """Chạy lệnh CHỈ XEM để kiểm tra máy/mạng/dịch vụ: dir, ls, whoami, hostname, ipconfig, ping, nslookup, netstat,
+    tasklist, ps, df, uptime, git status/log/diff. Không nối lệnh bằng ; & | > <."""
+    if not SHELL_ON:
+        return "LỖI: chức năng điều khiển máy đang tắt (OFFICE_SHELL=0)."
+    if re.search(r"[;&|><`$]", command) or not SAFE_CMD.match(command) or BLOCKED_CMD.search(command):
+        return "LỖI: chỉ cho phép lệnh xem thông tin đơn giản, không nối lệnh. Xem danh sách trong mô tả công cụ."
+    try:
+        r = subprocess.run(command, shell=True, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30, env=_clean_env())
+    except subprocess.TimeoutExpired:
+        return "LỖI: quá 30 giây nên đã dừng."
+    return f"exit={r.returncode}\n{r.stdout[-4000:]}\n{r.stderr[-2000:]}"
 
 
 @_tool
 def open_path(target: str) -> str:
     """Mở một file/thư mục trong dự án, hoặc một địa chỉ web (http/https), bằng ứng dụng mặc định của máy."""
     if not SHELL_ON:
-        return "Chức năng điều khiển máy đang tắt (OFFICE_SHELL=0)."
+        return "LỖI: chức năng điều khiển máy đang tắt (OFFICE_SHELL=0)."
     if re.match(r"https?://", target, re.I):
         webbrowser.open(target)
         return f"Đã mở {target} trên trình duyệt."
     p = _safe(target)
     if not p.exists():
-        return "Không tồn tại."
+        return "LỖI: không tồn tại."
     if os.name == "nt":
         os.startfile(str(p))
     else:
-        subprocess.Popen(["xdg-open", str(p)])
+        subprocess.Popen(["xdg-open", str(p)], env=_clean_env())
     return f"Đã mở {target}"
 
 
+# ---------------------------------------------------------------- Quyền theo vai (sinh từ agents.KIND)
 READ = [list_dir, read_file]
-REPORT = READ + [write_report]          # chỉ đọc code + ghi báo cáo vào workspace/
+REPORT = READ + [write_report]               # chỉ đọc code + ghi báo cáo vào workspace/
 WRITE = READ + [make_dir, write_file, edit_file, delete_path]
 COMPUTER = [run_command, open_path]
 
-PERMS = {
-    "frontend": WRITE + COMPUTER, "backend": WRITE + COMPUTER,
-    "database": WRITE + COMPUTER, "devops": WRITE + COMPUTER,
-    "writer": WRITE,
-    "tester": WRITE + [run_python] + COMPUTER,
-    "reviewer": REPORT, "security": REPORT, "architect": REPORT,
-    "ba": REPORT, "pm": REPORT, "ux": REPORT,
-    "giam_doc": [],
-}
+# Tên các công cụ thật sự GHI vào file dự án, để đối chiếu bằng chứng
+FILE_WRITE_TOOLS = {"write_file", "edit_file", "make_dir", "delete_path"}
 
 
 def tools_for(agent_key: str):
-    return PERMS.get(agent_key, [])
+    kind = KIND.get(agent_key)
+    if kind == "dev":
+        extra = [run_python] if agent_key in ("tester", "sdet") else []
+        return WRITE + extra + COMPUTER
+    if kind == "writer":
+        return list(WRITE)
+    if kind == "report":
+        return list(REPORT)
+    if kind == "ops":
+        return REPORT + [run_safe_command]
+    return []
+
+
+# Kiểm tra khi nạp: mọi agent phải có quyền xác định
+for _k in AGENTS:
+    assert _k in KIND, f"Agent {_k} chưa có KIND"

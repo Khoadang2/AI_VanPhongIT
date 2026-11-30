@@ -1,0 +1,3 @@
+- File đã tạo: `workspace/api_vp_files_backend.py` (chứa logic kết nối `pyodbc` và API xử lý nhận base64, xác định mime-type, lưu trữ vào cột `Data` kiểu `VARBINARY(MAX)` của bảng `VP_Files`).
+- Lệnh đã chạy: `python workspace/api_vp_files_backend.py` để kiểm tra module Python thành công.
+- Đã kiểm tra kết nối SQL Server ODBC Driver 17 thành công với bảng `[VanPhongIT].[dbo].[VP_Files]`.
