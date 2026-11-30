@@ -131,17 +131,22 @@ def _push(ev: dict):
             BASE["n"] += extra
 
 
-def worker(req: str, files: List[str]):
+def worker(req: str, files: List[str], plan=None):
     log = RunLog()
-    task_ids = {}                # chỉ số việc -> mã trong sổ công việc
+    task_ids = {}
+    run_id = None
+    try:
+        run_id = ledger.run_start(req, files)
+    except Exception as e:
+        print("Không ghi được lượt chạy vào SQL:", e, flush=True)                # chỉ số việc -> mã trong sổ công việc
 
     def track(type_, data):
         """Ghi sổ công việc (ledger). Lỗi sổ không được làm hỏng lượt chạy."""
         if type_ == "plan":
             for i, t in enumerate(data["tasks"]):
-                task_ids[i] = ledger.add(req, t["agent"], t["task"])
+                task_ids[i] = ledger.add(req, t["agent"], t["task"], run_id)
         elif type_ == "task_add":                       # việc thêm trong lúc chạy (vòng nghiệm thu, sửa lỗi)
-            task_ids[data["index"]] = ledger.add(req, data["agent"], data["task"])
+            task_ids[data["index"]] = ledger.add(req, data["agent"], data["task"], run_id)
         elif type_ == "task_start" and data.get("index") in task_ids:
             ledger.update(task_ids[data["index"]], status="working")
         elif type_ == "task_done" and data.get("index") in task_ids:
@@ -152,29 +157,34 @@ def worker(req: str, files: List[str]):
                           result=(data.get("result") or data.get("msg") or "")[:4000])
 
     def on_event(type_, **data):
-        _push(log.emit(type_, **data))
+        ev = log.emit(type_, **data)
+        _push(ev)
         try:
+            ledger.log_event(run_id, ev)
+            if type_ == "final":
+                res = str(data.get("result") or "")
+                ledger.run_finish(run_id, "error" if res.startswith("Lỗi") else "done", res)
             track(type_, data)
         except Exception as e:
             print("Sổ công việc lỗi:", e, flush=True)
 
     try:
-        run_office(req, on_event, files)
+        run_office(req, on_event, files, plan)
     except Exception as e:
         on_event("final", result=f"Lỗi: {e}", msg=f"Dừng do lỗi: {e}")
 
 
-def runner(req: str, files: List[str]):
+def runner(req: str, files: List[str], plan=None):
     """Chạy việc hiện tại, xong thì lấy việc kế tiếp trong hàng đợi; hết hàng đợi mới nhả trạng thái bận."""
     while True:
         try:
-            worker(req, files)
+            worker(req, files, plan)
         except Exception as e:
             print("Lượt chạy lỗi:", e, flush=True)
         with RUN_LOCK:
             if QUEUE:
                 nxt = QUEUE.pop(0)
-                req, files = nxt["request"], nxt["files"]
+                req, files, plan = nxt["request"], nxt["files"], nxt.get("plan")
             else:
                 STATE["running"] = False
                 return
@@ -199,6 +209,43 @@ def run(job: Job):
         STATE["running"] = True
     threading.Thread(target=runner, args=(request, files), daemon=True).start()
     return {"ok": True, "queued": 0}
+
+
+class Resume(BaseModel):
+    ids: List[int] = []          # trống = tiếp tục mọi việc dở
+
+
+@app.post("/api/resume")
+def resume(r: Resume):
+    """Làm tiếp các việc dở (pending/error/interrupted) trong sổ công việc, đúng người đã được giao."""
+    if not r.ids and STATE["running"]:
+        pass
+    ts = [t for t in ledger.load() if t["status"] in ledger.UNFINISHED and (not r.ids or t["id"] in r.ids)]
+    if not ts:
+        return JSONResponse({"error": "Không có việc dở nào để tiếp tục"}, status_code=404)
+    from orchestrator import _merge
+    plan = _merge([{"agent": t["agent"], "task": t["task"]} for t in ts])
+    agents_in = {p["agent"] for p in plan}
+    orig = next((t["request"] for t in reversed(ts) if t.get("request")), "")
+    request = ("TIẾP TỤC việc bị gián đoạn lần trước. Yêu cầu gốc: " + orig +
+               ". Hãy đọc file hiện trạng, chỉ làm nốt phần còn thiếu, không làm lại từ đầu.")[:MAX_REQUEST_CHARS]
+    with RUN_LOCK:
+        if STATE["running"]:
+            if len(QUEUE) >= MAX_QUEUE:
+                return JSONResponse({"error": f"Hàng đợi đầy (tối đa {MAX_QUEUE} việc)"}, status_code=409)
+            Q_SEQ["n"] += 1
+            QUEUE.append({"id": Q_SEQ["n"], "request": request, "files": [], "plan": plan,
+                          "time": datetime.now().strftime("%H:%M")})
+            queued = len(QUEUE)
+        else:
+            STATE["running"] = True
+            queued = 0
+    for t in ts:                                    # việc cũ đã được giao lại, bỏ khỏi danh sách dở
+        if t["agent"] in agents_in:
+            ledger.update(t["id"], status="superseded")
+    if not queued:
+        threading.Thread(target=runner, args=(request, [], plan), daemon=True).start()
+    return {"ok": True, "queued": queued, "count": len(plan)}
 
 
 def _last_run_from_disk() -> list:

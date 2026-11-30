@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 
 from dotenv import load_dotenv
@@ -35,8 +36,39 @@ EMPTY_WITH_TOOLS = ("(Agent không trả lời bằng văn bản. Hãy xem bằn
                     "để biết đã làm gì.)")
 
 
+HARD_SECS = TIMEOUT_MS / 1000 + 15
+
+
+def _generate(model, contents, cfg, deadline=None):
+    """Có giới hạn thời gian (budget): gọi Gemini trong luồng riêng, chờ tối đa theo đồng hồ thật.
+    Treo quá hạn thì bỏ luồng đó và báo lỗi, không kẹt mãi. Việc có công cụ (không budget) gọi thẳng như cũ."""
+    if not deadline:
+        return client.models.generate_content(model=model, contents=contents, config=cfg)
+    limit = max(5.0, min(HARD_SECS, deadline - time.time()))
+    box = {}
+
+    def run():
+        try:
+            box["r"] = client.models.generate_content(model=model, contents=contents, config=cfg)
+        except BaseException as e:
+            box["e"] = e
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(limit)
+    if th.is_alive():
+        raise TimeoutError(f"{model} không phản hồi sau {limit:.0f}s")
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
+
+
+def _log(model, attempt, e):
+    print(f"[LLM] {model} lần {attempt + 1}: {type(e).__name__}: {str(e)[:150]}", flush=True)
+
+
 def call_llm(system: str, prompt: str, json_mode: bool = False,
-             tools=None, attachments=None) -> str:
+             tools=None, attachments=None, budget=None) -> str:
     """attachments: danh sách (bytes, mime_type) cho ảnh/PDF gửi kèm.
 
     - Có tools: công cụ có thể đã chạy (đã ghi file). Nếu model trả rỗng thì KHÔNG gọi lại
@@ -55,10 +87,13 @@ def call_llm(system: str, prompt: str, json_mode: bool = False,
     contents.append(prompt)
 
     last_err = None
+    deadline = time.time() + budget if budget else None   # budget: số giây tối đa chờ (dùng cho bước chia việc)
     for model in MODELS:
         for attempt in range(3):
+            if deadline and time.time() > deadline:
+                raise RuntimeError(f"Quá {budget:.0f}s chờ Gemini, lỗi cuối: {last_err}")
             try:
-                r = client.models.generate_content(model=model, contents=contents, config=cfg)
+                r = _generate(model, contents, cfg, deadline)
                 text = (r.text or "").strip()
                 if text:
                     return text
@@ -68,14 +103,17 @@ def call_llm(system: str, prompt: str, json_mode: bool = False,
                 break                                  # thử model kế tiếp
             except errors.ServerError as e:
                 last_err = e
+                _log(model, attempt, e)
                 time.sleep(2 * (2 ** attempt))
             except errors.ClientError as e:
                 last_err = e
+                _log(model, attempt, e)
                 if e.code == 429:
                     time.sleep(15)
                     continue
                 break
             except Exception as e:                      # hết thời gian chờ, mất mạng...
                 last_err = e
+                _log(model, attempt, e)
                 time.sleep(2 * (2 ** attempt))
     raise RuntimeError(f"Tất cả model đều lỗi: {last_err}")

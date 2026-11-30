@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import re
@@ -166,6 +167,26 @@ def stop_background():
     _BG.clear()
 
 
+DETAIL_MAX = 6000      # số ký tự code tối đa phát kèm mỗi thao tác (để giao diện hiện code agent đang viết)
+
+
+def _detail(fn, args, kwargs, result) -> dict:
+    try:
+        b = inspect.signature(fn).bind_partial(*args, **kwargs).arguments
+    except TypeError:
+        b = dict(kwargs)
+    n = fn.__name__
+    if n in ("write_file", "write_report"):
+        return {"detail": str(b.get("content", ""))[:DETAIL_MAX]}
+    if n == "edit_file":
+        return {"old": str(b.get("old_text", ""))[:DETAIL_MAX // 2], "detail": str(b.get("new_text", ""))[:DETAIL_MAX // 2]}
+    if n == "read_file":
+        return {"detail": f"Đã đọc {len(str(result).splitlines())} dòng"}
+    if n in ("run_command", "run_python", "run_safe_command"):
+        return {"detail": str(result)[-1500:]}
+    return {}
+
+
 def _tool(fn):
     @wraps(fn)
     def inner(*args, **kwargs):
@@ -179,8 +200,9 @@ def _tool(fn):
             result = f"LỖI: {e}"
         ok = not str(result).startswith("LỖI")
         # name/ok/target là BẰNG CHỨNG THẬT: orchestrator dùng để đối chiếu với lời agent tự báo
+        extra = _detail(fn, args, kwargs, result) if ok else {"detail": str(result)[:500]}
         EMIT("tool", agent=CURRENT["agent"], msg=label if ok else f"{label} {str(result)[:100]}",
-             name=fn.__name__, ok=ok, target=target)
+             name=fn.__name__, ok=ok, target=target, **extra)
         return result
     return inner
 

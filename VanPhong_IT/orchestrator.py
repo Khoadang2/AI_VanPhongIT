@@ -7,12 +7,13 @@ from pathlib import Path
 
 import fs_tools
 import routing
-from agents import AGENTS, can_write
+from agents import AGENTS, KIND, can_write
 from llm import call_llm
 
 MAX_TASKS = 6          # số người tối đa được giao việc (mỗi người gọi Gemini 1 lần)
 MAX_ATTENDEES = 10     # số người tối đa vào họp theo yêu cầu thường (không tốn token)
 MAX_CONTEXT = 1200
+PLAN_BUDGET = float(os.getenv("OFFICE_PLAN_SECS", "45"))   # tối đa bao nhiêu giây chờ Gemini chia việc, quá thì dùng kế hoạch dự phòng
 GATHER_SECS = float(os.getenv("OFFICE_GATHER_SECS", "8"))  # chờ mọi người đi tới phòng họp (đặt 0 để bỏ)
 ALL_HANDS_SECS = float(os.getenv("OFFICE_ALL_HANDS_SECS", "15"))  # họp toàn thể đông người nên chờ lâu hơn
 ROOT = Path(__file__).parent
@@ -24,6 +25,9 @@ ALL_HANDS = re.compile(
     r"(họp|hop)\s+(lại\s+|lai\s+)?(toàn thể|toan the|tất cả|tat ca|cả công ty|ca cong ty|cả phòng|mọi người|moi nguoi)"
     r"|triệu tập\s+(toàn thể|tất cả|mọi người)|all[\s\-_]?hands|company meeting",
     re.I)
+
+# Hỏi danh sách thành viên / chức vụ: trả lời ngay từ agents.py, không gọi Gemini
+ROSTER = re.compile(r"(tong hop|liet ke|danh sach|xem|cho toi biet).{0,60}(agen|thanh vien|nhan vien).{0,80}(nhiem vu|chuc vu|vai tro|chuc nang)")
 
 RETRY_HINT = ("\n\nLẦN TRƯỚC bạn KHÔNG gọi công cụ ghi file nào nên việc chưa được làm thật. "
               "Bắt buộc gọi write_file hoặc edit_file ngay bây giờ. Nếu thật sự không thể, nói rõ lý do, "
@@ -114,6 +118,32 @@ def _merge_attendees(task_agents: list, extra) -> list:
 
 
 # ------------------------------------------------------------------ Lập kế hoạch
+WANT_CHANGE = re.compile(r"(sua truc tiep|sua (ngay|luon|code|file|ma nguon|lai|giup)|tu sua|build lai|ap dung luon|cai thien luon)")
+
+
+def _ensure_fix_phase(request: str, tasks: list):
+    """Khách bảo 'sửa trực tiếp / build lại' mà kế hoạch chỉ có việc đọc và báo cáo thì tự thêm bước sửa file thật."""
+    req_n = routing.norm(request)
+    if not WANT_CHANGE.search(req_n):
+        return tasks, []
+    if any(t["agent"] != "writer" and can_write(t["agent"]) and routing.needs_write(routing.norm(t["task"])) for t in tasks):
+        return tasks, []
+    html_only = re.search(r"(index|giao dien|html|css)", req_n) and not re.search(r"(\.py|python|server|agent|orchestrator|backend)", req_n)
+    wants = ["frontend"] if html_only else ["backend", "frontend"]
+    texts = {"backend": "Đọc báo cáo trong workspace/, SỬA TRỰC TIẾP file .py ở thư mục gốc rồi chạy py_compile",
+             "frontend": "Đọc báo cáo trong workspace/, SỬA TRỰC TIẾP file index.html theo đề xuất, kiểm tra lại"}
+    tasks = list(tasks)
+    while len(tasks) + len(wants) > MAX_TASKS and tasks:
+        i = next((i for i, t in enumerate(tasks) if t["agent"] == "writer"), 0)
+        tasks.pop(i)
+    done = {t["agent"] for t in tasks}
+    added = [k for k in wants if k not in done]
+    for k in added:
+        tasks.append({"agent": k, "task": texts[k]})
+    msg = [f"Khách yêu cầu sửa trực tiếp nhưng kế hoạch chỉ có việc đọc/báo cáo: thêm bước sửa file cho {_short(added)}"] if added else []
+    return tasks, msg
+
+
 def make_plan(request: str) -> dict:
     """Trả {"tasks", "attendees", "changes"}. Gemini chỉ ĐỀ XUẤT; routing.py kiểm tra lại để việc rơi đúng người."""
     locked = ", ".join(sorted(fs_tools.LOCKED)) or "(không có)"
@@ -127,6 +157,8 @@ def make_plan(request: str) -> dict:
         "Không giao cho giám đốc, CTO, PM... nếu yêu cầu không cần quyết định hay lập kế hoạch. "
         "Mỗi agent trong danh sách có nhãn quyền. Việc TẠO hoặc SỬA file/code CHỈ được giao cho agent có nhãn 'SỬA FILE': "
         f"{writers}. Agent nhãn 'CHỈ ĐỌC' chỉ phân tích và ghi báo cáo vào workspace/, tuyệt đối không giao việc sửa file cho họ. "
+        "Khi khách yêu cầu SỬA TRỰC TIẾP / cải thiện rồi build: việc đọc, đánh giá chỉ là bước đầu, BẮT BUỘC thêm ít nhất "
+        "một việc cho agent nhãn 'SỬA FILE' (backend sửa .py, frontend sửa index.html) đặt SAU các việc đánh giá. "
         "Chọn theo chuyên môn: giao diện/HTML/CSS/JS -> frontend; API/server/nghiệp vụ -> backend; "
         "app điện thoại -> mobile; bảng/SQL/migration -> database; pipeline/AI/mô hình -> data_ai; "
         "Docker/CI/CD/triển khai -> devops; giám sát/sao lưu/sự cố -> sre; viết test thủ công -> tester; "
@@ -157,7 +189,7 @@ def make_plan(request: str) -> dict:
         try:
             raw = call_llm(system + ("\nLẦN TRƯỚC JSON SAI. Chỉ trả JSON hợp lệ, không thêm chữ nào khác."
                                      if attempt else ""),
-                           f"Yêu cầu: {request}", json_mode=True)
+                           f"Yêu cầu: {request}", json_mode=True, budget=PLAN_BUDGET)
             parsed = _parse_json(raw)
             if isinstance(parsed, dict):
                 data = parsed
@@ -165,6 +197,8 @@ def make_plan(request: str) -> dict:
             last_err = "JSON không phải đối tượng"
         except Exception as e:
             last_err = e
+            if isinstance(e, RuntimeError):      # Gemini lỗi/quá hạn: không thử lại, dùng kế hoạch dự phòng
+                break
 
     changes = []
     if data is None:
@@ -185,6 +219,8 @@ def make_plan(request: str) -> dict:
             changes.append(f"Chuyển việc từ {_who(t['agent'])} sang {_who(new)}: việc cần ghi file")
             t["agent"] = new
     tasks = _merge(tasks)
+    tasks, ch3 = _ensure_fix_phase(request, tasks)
+    ch2 = ch2 + ch3
     return {"tasks": tasks, "attendees": _merge_attendees([t["agent"] for t in tasks], extra),
             "changes": changes + ch2}
 
@@ -386,7 +422,15 @@ def all_hands(on_event) -> str:
 
 
 # ------------------------------------------------------------------ Chạy văn phòng
-def run_office(request: str, on_event, files=None) -> str:
+def roster_answer(on_event) -> str:
+    label = {"dev": "sửa file + chạy lệnh", "writer": "sửa tài liệu", "report": "chỉ đọc + báo cáo", "ops": "chỉ đọc + lệnh kiểm tra"}
+    lines = [f"- {a['emoji']} **{_who(k)}**: {a['role']} _({label.get(KIND.get(k), '')})_" for k, a in AGENTS.items()]
+    final = f"Văn phòng có {len(AGENTS)} thành viên (cộng Điều phối An):\n\n" + "\n".join(lines)
+    on_event("final", result=final, msg="Hoàn thành")
+    return final
+
+
+def run_office(request: str, on_event, files=None, preset=None) -> str:
     files = files or []
     box = {"events": []}          # log công cụ của việc đang làm (bằng chứng)
 
@@ -399,15 +443,21 @@ def run_office(request: str, on_event, files=None) -> str:
     on_event("start", msg=request)
 
     # Chế độ 1: họp tất cả (gõ "họp toàn thể", "họp tất cả", "họp lại tất cả", "all hands"...)
-    if ALL_HANDS.search(request):
+    if ALL_HANDS.search(request) and not preset:
         return all_hands(on_event)
+
+    if not preset and not files and ROSTER.search(routing.norm(request)):
+        return roster_answer(on_event)
 
     # Chế độ 2: họp theo yêu cầu, chỉ người liên quan
     on_event("planning", agent="dieu_phoi", msg="Điều phối đang chia việc...")
     full_request = request
     if files:
         full_request += "\n\n(File đính kèm trong uploads/: " + ", ".join(files) + ")"
-    result = make_plan(full_request)
+    if preset:      # tiếp tục việc dở: dùng đúng danh sách việc, không chia lại
+        result = {"tasks": preset, "attendees": [t["agent"] for t in preset], "changes": []}
+    else:
+        result = make_plan(full_request)
     plan, attendees = result["tasks"], result["attendees"]
     for c in result["changes"]:                       # hiện rõ trên giao diện: ai bị đổi người và vì sao
         on_event("reassign", agent="dieu_phoi", msg=c)

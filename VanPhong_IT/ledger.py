@@ -4,6 +4,7 @@ import atexit
 import json
 import mimetypes
 import os
+import queue
 import threading
 import time
 from datetime import datetime
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from agents import AGENTS
+from agents import AGENTS, KIND
 
 load_dotenv()
 ROOT = Path(__file__).parent
@@ -42,6 +43,32 @@ BEGIN
   Name NVARCHAR(260) NOT NULL, Mime VARCHAR(100) NULL, Size INT NULL, Data VARBINARY(MAX) NOT NULL);
  CREATE INDEX IX_VP_Files_Name ON dbo.VP_Files(Name);
 END"""
+
+
+DDL_RUNS = """IF OBJECT_ID('dbo.VP_Runs','U') IS NULL
+BEGIN
+ CREATE TABLE dbo.VP_Runs (Id INT IDENTITY(1,1) PRIMARY KEY, StartedAt DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+  FinishedAt DATETIME2 NULL, Request NVARCHAR(MAX) NULL, Files NVARCHAR(MAX) NULL,
+  Status VARCHAR(15) NOT NULL DEFAULT 'running', Final NVARCHAR(MAX) NULL);
+END"""
+DDL_EVENTS = """IF OBJECT_ID('dbo.VP_Events','U') IS NULL
+BEGIN
+ CREATE TABLE dbo.VP_Events (Id BIGINT IDENTITY(1,1) PRIMARY KEY, RunId INT NULL, At DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+  Type VARCHAR(30) NOT NULL, AgentKey VARCHAR(30) NULL, TaskIndex INT NULL, Msg NVARCHAR(MAX) NULL);
+ CREATE INDEX IX_VP_Events_Run ON dbo.VP_Events(RunId);
+END"""
+DDL_FILEOPS = """IF OBJECT_ID('dbo.VP_FileOps','U') IS NULL
+BEGIN
+ CREATE TABLE dbo.VP_FileOps (Id BIGINT IDENTITY(1,1) PRIMARY KEY, RunId INT NULL, At DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+  AgentKey VARCHAR(30) NULL, Tool VARCHAR(30) NOT NULL, Path NVARCHAR(400) NULL, Ok BIT NOT NULL,
+  OldText NVARCHAR(MAX) NULL, NewText NVARCHAR(MAX) NULL);
+ CREATE INDEX IX_VP_FileOps_Run ON dbo.VP_FileOps(RunId);
+END"""
+DDL_AGENTS = """IF OBJECT_ID('dbo.VP_Agents','U') IS NULL
+ CREATE TABLE dbo.VP_Agents (AgentKey VARCHAR(30) PRIMARY KEY, Person NVARCHAR(50) NULL, Name NVARCHAR(80) NULL,
+  Role NVARCHAR(300) NULL, Kind VARCHAR(10) NULL)"""
+DDL_TASK_RUN = "IF COL_LENGTH('dbo.VP_Tasks','RunId') IS NULL ALTER TABLE dbo.VP_Tasks ADD RunId INT NULL"
+FILE_TOOLS = ("write_file", "edit_file", "write_report", "delete_path", "make_dir")
 
 
 def _now():
@@ -75,6 +102,13 @@ def _ensure():
     _run(f"IF DB_ID(N'{DB_NAME}') IS NULL CREATE DATABASE [{DB_NAME}]", db="master")
     _run(DDL)
     _run(DDL_FILES)
+    for d in (DDL_RUNS, DDL_EVENTS, DDL_FILEOPS, DDL_AGENTS, DDL_TASK_RUN):
+        _run(d)
+    for k, a in AGENTS.items():
+        _run("MERGE dbo.VP_Agents AS t USING (SELECT ? AS K) s ON t.AgentKey=s.K "
+             "WHEN MATCHED THEN UPDATE SET Person=?,Name=?,Role=?,Kind=? "
+             "WHEN NOT MATCHED THEN INSERT(AgentKey,Person,Name,Role,Kind) VALUES(?,?,?,?,?);",
+             (k, a.get("person"), a["name"], a["role"], KIND.get(k), k, a.get("person"), a["name"], a["role"], KIND.get(k)))
     _ready["ok"] = True
 
 
@@ -86,9 +120,9 @@ def _s_load():
              "secs": r[9]} for r in rows]
 
 
-def _s_add(request, agent, task, person, title):
-    r = _run("INSERT INTO dbo.VP_Tasks(Request,AgentKey,Person,Title,Task) OUTPUT INSERTED.Id VALUES(?,?,?,?,?)",
-             (request[:400], agent, person, title, task), "one")
+def _s_add(request, agent, task, person, title, run_id=None):
+    r = _run("INSERT INTO dbo.VP_Tasks(Request,AgentKey,Person,Title,Task,RunId) OUTPUT INSERTED.Id VALUES(?,?,?,?,?,?)",
+             (request[:400], agent, person, title, task, run_id), "one")
     return int(r[0])
 
 
@@ -123,11 +157,11 @@ def _j_save(ts):
     FILE.write_text(json.dumps(ts, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def _j_add(request, agent, task, person, title):
+def _j_add(request, agent, task, person, title, run_id=None):
     ts = _j_load()
     tid = max([t["id"] for t in ts], default=0) + 1
     ts.append({"id": tid, "time": _now(), "request": request[:200], "agent": agent, "person": person,
-               "title": title, "task": task, "status": "pending", "result": ""})
+               "title": title, "task": task, "status": "pending", "result": "", "run": run_id})
     _j_save(ts)
     return tid
 
@@ -159,10 +193,10 @@ def load() -> list:
     return r if ok else _j_load()
 
 
-def add(request: str, agent: str, task: str) -> int:
+def add(request: str, agent: str, task: str, run_id=None) -> int:
     with _lock:
         a = AGENTS.get(agent, {})
-        args = (request, agent, task, a.get("person", agent), a.get("name", agent))
+        args = (request, agent, task, a.get("person", agent), a.get("name", agent), run_id)
         ok, tid = _try_sql(_s_add, *args)
         if not ok:
             tid = _j_add(*args)
@@ -176,6 +210,54 @@ def update(tid: int, **kw):
         if not ok:
             _j_update(tid, kw)
         _notes()
+
+
+# ------------------------------------------------------------ lượt chạy, sự kiện, thao tác file
+def _s_run_start(request, files):
+    r = _run("INSERT INTO dbo.VP_Runs(Request,Files) OUTPUT INSERTED.Id VALUES(?,?)",
+             (request, ", ".join(files or []) or None), "one")
+    return int(r[0])
+
+
+def _s_run_finish(run_id, status, final):
+    _run("UPDATE dbo.VP_Runs SET FinishedAt=SYSDATETIME(),Status=?,Final=? WHERE Id=?", (status, final, run_id))
+
+
+def _s_event(run_id, ev):
+    _run("INSERT INTO dbo.VP_Events(RunId,Type,AgentKey,TaskIndex,Msg) VALUES(?,?,?,?,?)",
+         (run_id, str(ev.get("type"))[:30], ev.get("agent"), ev.get("index"), str(ev.get("msg") or "")))
+    if ev.get("type") == "tool" and ev.get("name") in FILE_TOOLS:
+        _run("INSERT INTO dbo.VP_FileOps(RunId,AgentKey,Tool,Path,Ok,OldText,NewText) VALUES(?,?,?,?,?,?,?)",
+             (run_id, ev.get("agent"), ev["name"], str(ev.get("target") or "")[:400], 1 if ev.get("ok") else 0,
+              ev.get("old"), ev.get("detail")))
+
+
+_evq = queue.Queue()
+
+
+def _ev_loop():
+    while True:
+        run_id, ev = _evq.get()
+        _try_sql(_s_event, run_id, ev)      # lỗi SQL chỉ bỏ qua, không làm chậm hay hỏng lượt chạy
+
+
+threading.Thread(target=_ev_loop, daemon=True).start()
+
+
+def run_start(request: str, files=None):
+    ok, rid = _try_sql(_s_run_start, request, files)
+    return rid if ok else None
+
+
+def run_finish(run_id, status: str, final: str):
+    if run_id:
+        _try_sql(_s_run_finish, run_id, status, (final or "")[:100000])
+
+
+def log_event(run_id, ev: dict):
+    """Ghi mọi sự kiện (hàng đợi nền) vào dbo.VP_Events; thao tác file ghi thêm vào dbo.VP_FileOps."""
+    if SQL_ON and run_id:
+        _evq.put((run_id, ev))
 
 
 # ------------------------------------------------------------ file khách đính kèm
@@ -251,7 +333,7 @@ atexit.register(_notes_now)     # tắt server thì ghi nốt
 
 
 def _write_notes(ts: list):
-    un = [t for t in ts if t["status"] != "done"]
+    un = [t for t in ts if t["status"] not in ("done", "superseded")]
     L = ["# Nhật ký công việc văn phòng IT", f"_Cập nhật: {_now()}_", "",
          f"## Chưa hoàn thành ({len(un)})"]
     L += [f"- {ICON.get(t['status'], '•')} **#{t['id']} {t['person']}** ({t['title']}): {t['task']}"

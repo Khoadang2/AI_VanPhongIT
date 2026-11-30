@@ -16,7 +16,7 @@ html,body{margin:0;height:100%;background:#cfe8ff;color:#0f172a;font:14px system
 #menu i{font-style:normal;width:22px;text-align:center}
 #menu .mg{padding:8px 10px 4px;font-size:12px;color:#64748b}
 #menu .mg:first-child{padding-top:4px}
-#rep{position:fixed;right:10px;bottom:10px;width:min(480px,90vw);max-height:42vh;overflow:auto;background:#fffffff2;border:1px solid #cbd5e1;border-radius:12px;padding:10px 12px;white-space:pre-wrap;display:none;box-shadow:0 4px 16px #0003}
+#rep{cursor:default;position:fixed;right:10px;bottom:10px;width:min(480px,90vw);max-height:42vh;overflow:auto;background:#fffffff2;border:1px solid #cbd5e1;border-radius:12px;padding:10px 12px;white-space:pre-wrap;display:none;box-shadow:0 4px 16px #0003}
 #hint{position:fixed;left:12px;bottom:10px;font-size:12px;color:#334155}
 #dlg{position:fixed;inset:0;background:#0008;display:none;align-items:center;justify-content:center;z-index:20}
 #dlgbox{width:min(760px,94vw);max-height:84vh;display:flex;flex-direction:column;background:#0b1220;color:#e2e8f0;border:1px solid #334155;border-radius:14px;box-shadow:0 8px 32px #000a}
@@ -28,6 +28,9 @@ html,body{margin:0;height:100%;background:#cfe8ff;color:#0f172a;font:14px system
 #dlgbody .tag{font-size:12px;padding:1px 8px;border-radius:99px;margin-left:6px}
 #dlgbody summary{cursor:pointer;color:#38bdf8;margin-top:4px}
 #dlgbody .res{white-space:pre-wrap;background:#111b2e;border-radius:8px;padding:8px 10px;margin-top:6px;max-height:40vh;overflow:auto;font-size:13px}
+#dlgbody pre.code{margin:6px 0;padding:8px 10px;background:#0a0f1c;border:1px solid #1e293b;border-radius:8px;overflow:auto;max-height:34vh;font:12px/1.5 Consolas,monospace;white-space:pre;color:#cbd5e1}
+.code .ad{background:#14532d66;color:#bbf7d0;display:block}.code .de{background:#7f1d1d66;color:#fecaca;display:block}
+.code .n{color:#475569;user-select:none;display:inline-block;width:3.5ch;text-align:right;margin-right:10px}
 </style></head><body>
 <div id="hud"><input type="text" id="req" placeholder="Giao việc cho văn phòng... (Enter)">
 <input type="file" id="fi" multiple hidden><button id="up" class="s" title="Đính kèm file">📎</button><button id="go">🚀 Giao việc</button><div id="mw"><button id="mb" class="s" aria-haspopup="true" aria-expanded="false">☰ Menu</button>
@@ -44,7 +47,7 @@ html,body{margin:0;height:100%;background:#cfe8ff;color:#0f172a;font:14px system
 <div class="mg">Giao diện</div>
 <button id="nt" role="menuitem"><i>🌙</i><span>Chế độ đêm</span></button>
 </div></div></div>
-<div id="rep"></div><div id="hint">Kéo chuột: xoay · Lăn chuột: zoom · Bấm vào bảng trên tường: xem chi tiết</div>
+<div id="rep"></div><div id="hint">Kéo chuột: xoay · Lăn chuột: zoom · Bấm vào nhân viên: xem code họ đang làm · Bấm vào bảng: xem chi tiết</div>
 <div id="dlg"><div id="dlgbox"><div id="dlghd"><b id="dlgtitle"></b><button id="dlgx">✕ Đóng</button></div><div id="dlgbody"></div></div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
@@ -116,6 +119,10 @@ function chair(x,z,f){const g=new THREE.Group();g.position.set(x,0,z);g.rotation
  add(.5,.08,.5,0x475569,0,.42,0);add(.5,.55,.07,0x475569,0,.72,-.27);add(.07,.38,.07,0x64748b,0,.2,0);add(.5,.03,.5,0x64748b,0,.03,0)}
 
 /* ---------- thế giới ---------- */
+function woodTex(){const c=document.createElement('canvas');c.width=256;c.height=256;const g=c.getContext('2d');
+ for(let i=0;i<8;i++){g.fillStyle=['#e6b97c','#dfae6e','#e9c08a','#d9a863'][i%4];g.fillRect(0,i*32,256,32);g.fillStyle='#00000018';g.fillRect(0,i*32,256,1.5);
+  for(let k=0;k<3;k++){g.fillStyle='#00000010';g.fillRect((i*71+k*97)%256,i*32,1.5,32)}}
+ const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(14,6.5);return t}
 function buildWorld(){
  scene.fog=new THREE.Fog(0xcfe8ff,130,320);
  const wc=document.createElement('canvas');wc.width=wc.height=64;const wg=wc.getContext('2d');wg.fillStyle='#f1f5f9';wg.fillRect(0,0,64,64);
@@ -127,7 +134,7 @@ function buildWorld(){
  for(const i of[3,4,2,5,1,6,0,7]){const x=14.8+1.5*i;MEETSEATS.push({x,z:-8.3,f:0,side:'N'},{x,z:-4.7,f:PI,side:'S'})}
  MEETSEATS.push({x:13.4,z:-6.5,f:PI/2,side:'W'},{x:26.6,z:-6.5,f:-PI/2,side:'E'});
 
- GRASS=floor(700,700,0xa7dba0,0,0,-.06);
+ GRASS=floor(700,700,0xb5e8a8,0,0,-.06);
  floor(76,45,0xe8eef5,0,4.5,.004);
  const RD=0x6b7280;
  floor(320,8,RD,0,-22,.007);floor(320,8,RD,0,31,.007);floor(8,320,RD,-42,4.5,.008);floor(8,320,RD,42,4.5,.008);
@@ -158,10 +165,10 @@ function buildWorld(){
  for(let z=-30;z<=40;z+=17){if(Math.abs(z+22)<9||Math.abs(z-31)<9)continue;for(const x of[-62,-82,62,82])building(x,z,13,13,9+rnd()*22,pc())}
 
  // sàn tòa nhà
- floor(56,26,0xf8fafc,0,0,.012);
+ const wm=new THREE.Mesh(new THREE.PlaneGeometry(56,26),new THREE.MeshLambertMaterial({map:woodTex()}));wm.rotation.x=-PI/2;wm.position.set(0,.012,0);wm.receiveShadow=true;scene.add(wm);
  floor(12,12,0xf3e2c7,-22,-7,.014);floor(12,14,0xdff3e8,-22,6,.014);
- floor(16,12.5,0xe3e8f8,20,-6.75,.014);floor(16,10,0xd5dde8,20,8,.014);
- floor(26,5,0xe9e5fb,-2,-8.6,.016);floor(26,4.6,0xe0f0fe,-2,-2.6,.016);floor(26,4.6,0xe3f6ec,-2,10.4,.016);
+ floor(16,12.5,0xbcd0f7,20,-6.75,.014);floor(16,10,0xc3cedd,20,8,.014);
+ floor(26,5,0xb9a7f0,-2,-8.6,.016);floor(26,4.6,0xffc98a,-2,-2.6,.016);floor(26,4.6,0x9fe0b4,-2,10.4,.016);
  floor(2,3,0x1e293b,-3,13.5,.02);
  const rug=new THREE.Mesh(new THREE.CircleGeometry(2.4,40),new THREE.MeshLambertMaterial({color:0xc4b5fd}));rug.rotation.x=-Math.PI/2;rug.position.set(HUB.x,.02,HUB.z);scene.add(rug);
  const rg=new THREE.Mesh(new THREE.RingGeometry(1.7,1.9,48),new THREE.MeshBasicMaterial({color:0x8b5cf6,side:THREE.DoubleSide}));rg.rotation.x=-Math.PI/2;rg.position.set(HUB.x,.03,HUB.z);scene.add(rg);
@@ -196,7 +203,7 @@ function buildWorld(){
  box(.5,.9,.5,0xe5e7eb,-16.7,.45,3.2);cyl(.2,.2,.5,0x7dd3fc,-16.7,1.15,3.2,12);box(.12,.1,.12,0x1d4ed8,-17,.8,3.2,{ns:1});
 
  // phòng họp lớn: bàn dài 12m, 18 chỗ
- floor(15,11.6,0xcdd7ee,20,-6.8,.018);
+ floor(15,11.6,0xa9c4f5,20,-6.8,.018);
  box(12,.12,2.6,0xe2e8f0,20,.78,-6.5);box(10,.7,.9,0x64748b,20,.38,-6.5);cyl(.25,.25,.12,0x1f2937,20,.9,-6.5,12);
  for(const s of MEETSEATS){chair(s.x,s.z,s.f);
   const end=s.side==='W'||s.side==='E';
@@ -243,7 +250,7 @@ function makeAgent(info,o){
  const seat=o.seat!==false;
  const a=A[info.key]={...h,g,ring,lab,bub,person:info.person||info.name,name:info.name,emoji:info.emoji,
   home:{x:o.x,z:o.z},homeFace:o.f||0,face:o.f||0,sitAt:{x:o.x,z:o.z},inMeet:null,
-  via:o.via||[],path:[],pause:0,bt:0,state:'idle',chip:'',seat,sit:seat?1:0,phase:Math.random()*6,cup:false};
+  via:o.via||[],path:[],pause:0,bt:0,state:'idle',chip:'',seat,sit:seat?1:0,phase:Math.random()*6,cup:false,feed:[]};
  drawLabel(a);return a}
 
 /* ---------- bảng lớn trên tường ---------- */
@@ -383,10 +390,14 @@ function socialTick(dt){
    if(S.t>=S.dur)endSocial(S)}}}
 
 /* ---------- sự kiện từ server ---------- */
+function feedPush(ev){const a=A[ev.agent];if(!a)return;
+ if(ev.type==='task_start')a.feed.push({sep:ev.task,time:ev.time});
+ else if(ev.type==='tool')a.feed.push({time:ev.time,name:ev.name,ok:ev.ok,target:ev.target,detail:ev.detail,old:ev.old});
+ if(a.feed.length>80)a.feed.splice(0,a.feed.length-80)}
 function handle(ev){
- const a=A[ev.agent],C=A.dieu_phoi;
- if(ev.type==='tool'&&FILE_OPS[ev.name])EDITS.push({time:ev.time,agent:ev.agent,name:ev.name,target:ev.target,ok:ev.ok});
- if(ev.type==='start'){endMeeting();endAllSocial();TASKS.length=0;LOG.length=0;EDITS.length=0;Object.values(A).forEach(o=>{o.chip='';setState(o,'idle')});$('rep').style.display='none';$('rep').textContent='';say(C,'Nhận việc: '+ev.msg,4);drawMeet()}
+ const a=A[ev.agent],C=A.dieu_phoi;feedPush(ev);
+ if(ev.type==='tool'&&FILE_OPS[ev.name])EDITS.push({id:EDITS.length,time:ev.time,agent:ev.agent,name:ev.name,target:ev.target,ok:ev.ok,detail:ev.detail,old:ev.old});
+ if(ev.type==='start'){endMeeting();endAllSocial();TASKS.length=0;LOG.length=0;EDITS.length=0;Object.values(A).forEach(o=>{o.chip='';o.feed=[];setState(o,'idle')});$('rep').style.display='none';$('rep').textContent='';say(C,'Nhận việc: '+ev.msg,4);drawMeet()}
  else if(ev.type==='planning'||ev.type==='synthesizing')say(C,ev.msg,3)
  else if(ev.type==='plan'){ev.tasks.forEach(t=>TASKS.push({agent:t.agent,task:t.task,st:'pending'}));say(C,'Đã chia '+ev.tasks.length+' việc',3)}
  else if(ev.type==='task_add'){TASKS.push({agent:ev.agent,task:ev.task,st:'pending'})}
@@ -401,23 +412,23 @@ function handle(ev){
  else if(ev.type==='tool'&&a){a.chip=ev.msg;drawLabel(a)}
  else if(ev.type==='task_done'&&a){if(TASKS[ev.index])Object.assign(TASKS[ev.index],{st:'done',result:ev.result,secs:ev.secs});a.chip='Hoàn thành';setState(a,'done');say(a,'Xong ✓',3);drawMeet()}
  else if(ev.type==='task_error'&&a){if(TASKS[ev.index])Object.assign(TASKS[ev.index],{st:'error',result:'Lỗi: '+(ev.msg||'')});a.chip=ev.msg||'Lỗi';setState(a,'error');say(a,'Lỗi ✗',3);drawMeet()}
- else if(ev.type==='final'){endMeeting();say(C,'Hoàn thành 🏁',5);$('rep').textContent=ev.result||''}
+ else if(ev.type==='final'){endMeeting();say(C,'Hoàn thành 🏁',5);$('rep').textContent=ev.result||'';if(ev.result)$('rep').style.display='block'}
  LOG.push({time:ev.time,text:(a?a.person:'Điều phối')+': '+(ev.msg||''),result:(ev.type==='task_done'||ev.type==='final')?ev.result:''});drawBoards();if(DLG.kind)renderDlg()}
 
 let next=-1;
 /* Mở/tải lại trang: dựng lại bảng nhiệm vụ, hoạt động, báo cáo từ lượt chạy gần nhất (không phát lại hoạt ảnh) */
 function restore(evs,running){
  let st=-1;evs.forEach((e,i)=>{if(e.type==='start')st=i});if(st<0)return;
- TASKS.length=0;LOG.length=0;EDITS.length=0;$('rep').textContent='';let fin=false;
+ TASKS.length=0;LOG.length=0;EDITS.length=0;Object.values(A).forEach(o=>o.feed=[]);$('rep').textContent='';let fin=false;
  evs.slice(st).forEach(ev=>{
-  const a=A[ev.agent];
+  const a=A[ev.agent];feedPush(ev);
   if(ev.type==='plan')ev.tasks.forEach(t=>TASKS.push({agent:t.agent,task:t.task,st:'pending'}));
   else if(ev.type==='task_add')TASKS.push({agent:ev.agent,task:ev.task,st:'pending'});
   else if(ev.type==='task_start'&&TASKS[ev.index])TASKS[ev.index].st='working';
   else if(ev.type==='task_done'&&TASKS[ev.index])Object.assign(TASKS[ev.index],{st:'done',result:ev.result,secs:ev.secs});
   else if(ev.type==='task_error'&&TASKS[ev.index])Object.assign(TASKS[ev.index],{st:'error',result:'Lỗi: '+(ev.msg||'')});
   else if(ev.type==='final'){fin=true;$('rep').textContent=ev.result||''}
-  else if(ev.type==='tool'&&FILE_OPS[ev.name])EDITS.push({time:ev.time,agent:ev.agent,name:ev.name,target:ev.target,ok:ev.ok});
+  else if(ev.type==='tool'&&FILE_OPS[ev.name])EDITS.push({id:EDITS.length,time:ev.time,agent:ev.agent,name:ev.name,target:ev.target,ok:ev.ok,detail:ev.detail,old:ev.old});
   LOG.push({time:ev.time,text:(a?a.person:'Điều phối')+': '+(ev.msg||''),result:(ev.type==='task_done'||ev.type==='final')?ev.result:''})});
  if(!running&&!fin)TASKS.forEach(t=>{if(t.st==='pending'||t.st==='working')t.st='interrupted'});
  TASKS.forEach(t=>{const a=A[t.agent];if(!a)return;
@@ -433,6 +444,12 @@ async function loadLedger(){
   else{let m='';try{m=(await r.json()).error||''}catch(e){}LEDGER_ERR='Lỗi '+r.status+(m?': '+m:'')}
  }catch(e){LEDGER_ERR='Không kết nối được server: '+e.message}
  if(DLG.kind==='ledger')renderDlg()}
+async function resume(id){
+ try{const r=await fetch('/api/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:id?[id]:[]})});
+  let j={};try{j=await r.json()}catch(e){}
+  if(!r.ok){alert(j.error||'Lỗi '+r.status);return}
+  say(A.dieu_phoi,j.queued?'Đã xếp hàng việc tiếp tục':'Bắt đầu làm tiếp '+j.count+' việc dở',4);closeDlg()
+ }catch(e){alert('Không kết nối được server')}}
 function setLF(v){DLG.lf=v;renderDlg()}
 let QLIST=null,QERR='',QDRAFT='';
 async function loadQueue(){
@@ -483,6 +500,7 @@ async function send(){
  else if(!r.ok)alert('Không giao được việc (lỗi '+r.status+')')
  else{picked=[];$('fi').value='';$('up').textContent='📎';$('req').value='';const j=await r.json();if(j.queued)say(A.dieu_phoi,'Đã xếp hàng: việc thứ '+j.queued+' chờ',4)}}
 $('go').onclick=send;$('req').onkeydown=e=>{if(e.key==='Enter')send()};
+$('rep').title='Nhấp đúp để đóng';$('rep').ondblclick=()=>{$('rep').style.display='none'};
 $('tg').onclick=()=>{const r=$('rep');r.style.display=r.style.display==='block'?'none':'block'};
 $('lg').onclick=()=>openDlg('ledger');$('qb').onclick=()=>openDlg('queue');$('ed').onclick=()=>openDlg('edits');
 $('rc').onclick=()=>{az=-.5;el=.78;dist=82;tx=0;tz=2;spin=false;spinLbl()};
@@ -495,7 +513,7 @@ $('mb').onclick=e=>{e.stopPropagation();setMenu(!$('menu').classList.contains('o
 $('menu').onclick=e=>{if(e.target.closest('button'))setMenu(false)};
 document.addEventListener('click',e=>{if(!e.target.closest('#mw'))setMenu(false)});
 addEventListener('keydown',e=>{if(e.key==='Escape')setMenu(false)});
-function applyTheme(){const sky=night?0x1b2540:0xcfe8ff;scene.background.setHex(sky);scene.fog.color.setHex(sky);AMB.intensity=night?.5:.85;SUN.intensity=night?.2:.7;GRASS.material.color.setHex(night?0x3f6b4a:0xa7dba0)}
+function applyTheme(){const sky=night?0x1b2540:0xcfe8ff;scene.background.setHex(sky);scene.fog.color.setHex(sky);AMB.intensity=night?.55:1;SUN.intensity=night?.25:.9;GRASS.material.color.setHex(night?0x3f6b4a:0xb5e8a8)}
 $('nt').onclick=()=>{night=!night;$('nt').querySelector('i').textContent=night?'☀️':'🌙';$('nt').querySelector('span').textContent=night?'Chế độ ngày':'Chế độ đêm';applyTheme()};
 
 function setCam(){cam.position.set(tx+Math.sin(az)*Math.cos(el)*dist,Math.sin(el)*dist,tz+Math.cos(az)*Math.cos(el)*dist);cam.lookAt(tx,0,tz)}
@@ -529,13 +547,19 @@ function loop(){requestAnimationFrame(loop);const dt=Math.min(clk.getDelta(),.1)
  setCam();R.render(scene,cam)}
 
 /* ---------- bấm vào bảng để xem chi tiết ---------- */
-const DLG={kind:null,open:new Set(),lf:'all',qedit:null};
+const DLG={kind:null,open:new Set(),lf:'all',qedit:null,agent:null};
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 const FILE_OPS={write_file:'Ghi file',edit_file:'Sửa file',write_report:'Ghi báo cáo',delete_path:'Xóa',make_dir:'Tạo thư mục'};
 let LEDGER=null,LEDGER_ERR='';
 const STI={interrupted:['⚠','#fb923c','Bị gián đoạn'],pending:['○','#94a3b8','Chờ'],working:['●','#facc15','Đang làm'],done:['✓','#22c55e','Xong'],error:['✗','#ef4444','Lỗi']};
 function toggleD(el){el.open?DLG.open.add(el.dataset.id):DLG.open.delete(el.dataset.id)}
 function det(id,body){return `<details data-id="${id}" ontoggle="toggleD(this)" ${DLG.open.has(id)?'open':''}><summary>Xem kết quả</summary><div class="res">${esc(body)}</div></details>`}
+function codeBlock(e){let h='',n=0;
+ if(e.old)e.old.split('\n').forEach(l=>{h+=`<span class="de">- ${esc(l)}</span>`});
+ (e.detail||'').split('\n').forEach(l=>{n++;h+=e.old?`<span class="ad">+ ${esc(l)}</span>`:`<span class="n">${n}</span>${esc(l)}\n`});
+ return `<pre class="code">${h}</pre>`}
+function codeDet(id,e){return `<details data-id="${id}" ontoggle="toggleD(this)" ${DLG.open.has(id)?'open':''}><summary>Xem code</summary>${codeBlock(e)}</details>`}
+function openAgent(k){DLG.agent=k;openDlg('agent')}
 function renderDlg(){
  const box=$('dlgbody'),k=DLG.kind;if(!k)return;
  const top=box.scrollTop,atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<40;
@@ -560,18 +584,25 @@ function renderDlg(){
  else if(k==='ledger'){title='SỔ CÔNG VIỆC';col='#f472b6';
   if(LEDGER_ERR)h=`<p style="color:#f87171">${esc(LEDGER_ERR)}</p>`;
   else if(!LEDGER)h='<p class="mut">Đang tải sổ công việc...</p>';
-  else{const un=LEDGER.filter(t=>t.status!=='done'),dn=LEDGER.filter(t=>t.status==='done');
+  else{const un=LEDGER.filter(t=>t.status!=='done'&&t.status!=='superseded'),dn=LEDGER.filter(t=>t.status==='done');
    const lst=DLG.lf==='open'?un.slice().reverse():DLG.lf==='done'?dn.slice().reverse():[...un.slice().reverse(),...dn.slice().reverse()];
    const tab=(v,t)=>`<button onclick="setLF('${v}')" style="margin-right:6px;background:${DLG.lf===v?'#334155':'#1e293b'};color:#e2e8f0;border:0;border-radius:8px;padding:5px 10px;cursor:pointer">${t}</button>`;
-   h=`<div style="margin-bottom:8px">${tab('all','Tất cả '+LEDGER.length)}${tab('open','Chưa xong '+un.length)}${tab('done','Đã xong '+dn.length)}</div>`;
+   h=`<div style="margin-bottom:8px">${tab('all','Tất cả '+LEDGER.length)}${tab('open','Chưa xong '+un.length)}${tab('done','Đã xong '+dn.length)}${un.length?`<button onclick="resume()" style="margin-left:10px;background:#1d4ed8;color:#fff;border:0;border-radius:8px;padding:5px 10px;cursor:pointer">▶ Tiếp tục tất cả (${un.length})</button>`:''}</div>`;
    if(!lst.length)h+='<p class="mut">Không có việc nào.</p>';
    lst.forEach(t=>{const a=A[t.agent]||{emoji:'',person:t.person},s=STI[t.status]||STI.pending;
-    h+=`<div class="it"><div class="hd"><span style="color:${s[1]}">${s[0]}</span> <b>#${t.id} ${esc(a.emoji)} ${esc(t.person)}</b> <span class="mut">(${esc(t.title)})</span><span class="tag" style="background:${s[1]}22;color:${s[1]}">${s[2]}${t.secs?' · '+Math.round(t.secs)+'s':''}</span></div><div>${esc(t.task)}</div><div class="mut">${esc(t.time)} · ${esc(short(t.request,80))}</div>${t.result?det('g'+t.id,t.result):''}</div>`})}}
+    h+=`<div class="it"><div class="hd"><span style="color:${s[1]}">${s[0]}</span> <b>#${t.id} ${esc(a.emoji)} ${esc(t.person)}</b> <span class="mut">(${esc(t.title)})</span><span class="tag" style="background:${s[1]}22;color:${s[1]}">${s[2]}${t.secs?' · '+Math.round(t.secs)+'s':''}</span></div><div>${esc(t.task)}</div><div class="mut">${esc(t.time)} · ${esc(short(t.request,80))}</div>${t.status!=='done'?`<button onclick="resume(${t.id})" style="margin-top:6px;background:#1e293b;color:#7dd3fc;border:0;border-radius:8px;padding:5px 10px;cursor:pointer">▶ Tiếp tục việc này</button>`:''}${t.result?det('g'+t.id,t.result):''}</div>`})}}
  else if(k==='edits'){title='THAO TÁC SỬA FILE';col='#fbbf24';
   h='<p class="mut">Bản cũ của file tự sao lưu trong .backups/, file bị xóa nằm trong .trash/ (muốn hoàn tác thì chép lại).</p>';
   if(!EDITS.length)h+='<p class="mut">Lượt chạy gần nhất chưa sửa file nào.</p>';
   EDITS.slice().reverse().forEach(e=>{const a=A[e.agent]||{emoji:'',person:e.agent};
-   h+=`<div class="it"><div class="hd"><span style="color:${e.ok?'#22c55e':'#ef4444'}">${e.ok?'✓':'✗'}</span> <b>${esc(FILE_OPS[e.name])}</b> <span class="mut">${esc(e.time)} · ${esc(a.emoji)} ${esc(a.person)}</span></div><div style="font-family:monospace;word-break:break-all">${esc(e.target)}</div></div>`})}
+   h+=`<div class="it"><div class="hd"><span style="color:${e.ok?'#22c55e':'#ef4444'}">${e.ok?'✓':'✗'}</span> <b>${esc(FILE_OPS[e.name])}</b> <span class="mut">${esc(e.time)} · ${esc(a.emoji)} ${esc(a.person)}</span></div><div style="font-family:monospace;word-break:break-all">${esc(e.target)}</div>${(e.detail||e.old)?codeDet('e'+e.id,e):''}</div>`})}
+ else if(k==='agent'){const a=A[DLG.agent]||{emoji:'',person:'?',name:'',feed:[],state:'idle'},
+  t=TASKS.find(t=>A[t.agent]===a&&t.st==='working')||[...TASKS].reverse().find(t=>A[t.agent]===a),s=STI[a.state==='idle'?'pending':a.state]||STI.pending;
+  title=a.emoji+' '+a.person+' · '+a.name;col='#38bdf8';
+  h=`<div class="it"><span style="color:${s[1]}">${s[0]} ${s[2]}</span> ${t?'· '+esc(t.task):'<span class="mut">· chưa có việc</span>'}</div>`;
+  if(!a.feed.length)h+='<p class="mut">Chưa có thao tác nào. Khi agent đọc hoặc sửa file, code hiện ở đây ngay khi agent ghi (mỗi lần gọi công cụ).</p>';
+  a.feed.forEach(f=>{if(f.sep){h+=`<div class="it"><span class="mut">${esc(f.time)}</span> <b>▶ Việc:</b> ${esc(f.sep)}</div>`;return}
+   h+=`<div class="it"><div class="hd"><span style="color:${f.ok?'#22c55e':'#ef4444'}">${f.ok?'✓':'✗'}</span> <b>${esc(FILE_OPS[f.name]||f.name)}</b> <span class="mut">${esc(f.time)}</span></div><div style="font-family:monospace;word-break:break-all">${esc(f.target)}</div>${(f.detail||f.old)?codeBlock(f):''}</div>`})}
  else if(k==='log'){title='BẢNG HOẠT ĐỘNG';col='#a78bfa';
   if(!LOG.length)h='<p class="mut">Chưa có hoạt động nào.</p>';
   LOG.forEach((e,i)=>{h+=`<div class="it"><div class="hd"><span class="mut">${esc(e.time)}</span> ${esc(e.text)}</div>${e.result?det('l'+i,e.result):''}</div>`})}
@@ -581,8 +612,8 @@ function renderDlg(){
    ms.forEach(a=>{const s=STI[a.state==='idle'?'pending':a.state]||STI.pending,t=TASKS.find(t=>A[t.agent]===a);
     h+=`<div class="it"><div class="hd"><span style="color:${s[1]}">${s[0]}</span> <b>${esc(a.emoji)} ${esc(a.person)}</b> <span class="mut">(${esc(a.name)})</span></div>${t?`<div>${esc(t.task)}</div>`:'<div class="mut">Dự họp, chưa có việc riêng</div>'}</div>`})}}
  $('dlgtitle').textContent=title;$('dlgtitle').style.color=col;box.innerHTML=h;
- box.scrollTop=(k==='log'&&atBottom)?box.scrollHeight:top}
-function openDlg(k){DLG.kind=k;DLG.open.clear();DLG.qedit=null;$('dlg').style.display='flex';renderDlg();if(k==='ledger')loadLedger();if(k==='queue')loadQueue();if(k==='log')$('dlgbody').scrollTop=$('dlgbody').scrollHeight}
+ box.scrollTop=((k==='log'||k==='agent')&&atBottom)?box.scrollHeight:top}
+function openDlg(k){DLG.kind=k;DLG.open.clear();DLG.qedit=null;$('dlg').style.display='flex';renderDlg();if(k==='ledger')loadLedger();if(k==='queue')loadQueue();if(k==='log'||k==='agent')$('dlgbody').scrollTop=$('dlgbody').scrollHeight}
 function closeDlg(){DLG.kind=null;$('dlg').style.display='none'}
 $('dlgx').onclick=closeDlg;$('dlg').onclick=e=>{if(e.target===$('dlg'))closeDlg()};
 addEventListener('keydown',e=>{if(e.key==='Escape')closeDlg()});
@@ -591,6 +622,11 @@ function hitBoard(e){const r=R.domElement.getBoundingClientRect();
  MV.set((e.clientX-r.left)/r.width*2-1,-((e.clientY-r.top)/r.height)*2+1);RC.setFromCamera(MV,cam);
  const h=RC.intersectObjects([S1.m,S2.m,MSCR.m]);
  return h.length?(h[0].object===S1.m?'tasks':h[0].object===S2.m?'log':'meet'):null}
+
+function hitAgent(e){const r=R.domElement.getBoundingClientRect();
+ MV.set((e.clientX-r.left)/r.width*2-1,-((e.clientY-r.top)/r.height)*2+1);RC.setFromCamera(MV,cam);
+ const h=RC.intersectObjects(Object.values(A).map(a=>a.g),true);if(!h.length)return null;
+ let o=h[0].object;while(o){const k=Object.keys(A).find(k=>A[k].g===o);if(k)return k;o=o.parent}return null}
 
 /* ---------- chỗ ngồi làm việc ---------- */
 const SEATS={
@@ -606,8 +642,8 @@ async function init(){
  scene=new THREE.Scene();scene.background=new THREE.Color(0xcfe8ff);
  cam=new THREE.PerspectiveCamera(46,innerWidth/innerHeight,.1,600);
  R=new THREE.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));R.setSize(innerWidth,innerHeight);R.shadowMap.enabled=true;document.body.appendChild(R.domElement);
- AMB=new THREE.AmbientLight(0xffffff,.85);scene.add(AMB);
- SUN=new THREE.DirectionalLight(0xfff7e6,.7);SUN.position.set(30,60,40);SUN.castShadow=true;SUN.shadow.mapSize.set(2048,2048);
+ AMB=new THREE.AmbientLight(0xffffff,1);scene.add(AMB);scene.add(new THREE.HemisphereLight(0xffffff,0xffe4c4,.45));
+ SUN=new THREE.DirectionalLight(0xfff7e6,.9);SUN.position.set(30,60,40);SUN.castShadow=true;SUN.shadow.mapSize.set(2048,2048);
  Object.assign(SUN.shadow.camera,{left:-90,right:90,top:70,bottom:-70,near:1,far:220});scene.add(SUN);
  buildWorld();
  S1=screen(-9);S2=screen(3);MSCR=meetScreen();
@@ -626,8 +662,8 @@ async function init(){
  cv.onwheel=e=>{dist=Math.min(180,Math.max(12,dist+e.deltaY*.04))};
  const cv2=R.domElement;
  cv2.addEventListener('pointerdown',e=>{pdx=e.clientX;pdy=e.clientY});
- cv2.addEventListener('pointerup',e=>{if(Math.hypot(e.clientX-pdx,e.clientY-pdy)<6){const k=hitBoard(e);if(k)openDlg(k)}});
- cv2.addEventListener('pointermove',e=>{if(!drag)cv2.style.cursor=hitBoard(e)?'pointer':'default'});
+ cv2.addEventListener('pointerup',e=>{if(Math.hypot(e.clientX-pdx,e.clientY-pdy)<6){const ak=hitAgent(e);if(ak){openAgent(ak);return}const k=hitBoard(e);if(k)openDlg(k)}});
+ cv2.addEventListener('pointermove',e=>{if(!drag)cv2.style.cursor=(hitBoard(e)||hitAgent(e))?'pointer':'default'});
  onresize=()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();R.setSize(innerWidth,innerHeight)};
  loop();poll()}
 init();
