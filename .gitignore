@@ -1,5 +1,9 @@
 .env
+<<<<<<< HEAD
 .venv/__pycache__/
 *.pyc
 VanPhong_IT/logs/
 .env
+=======
+.venv/
+>>>>>>> 826c7514050daa83e3b9a7a4b7847064de249dd6
