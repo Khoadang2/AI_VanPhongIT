@@ -1,9 +1,14 @@
+import sys as _sys
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parent / "office"))   # office/ phải đứng đầu (có office/skills.py)
 import atexit
 import base64
 import binascii
 import hmac
 import json
+import fnmatch
 import os
+import re
 import secrets
 import threading
 from pathlib import Path
@@ -12,11 +17,16 @@ from typing import List, Optional
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 import fs_tools
 import ledger
+import llm
+import skills
+import worktree
+import workflow
+from paths import ROOT_DIR
 from agents import AGENTS, KIND
 from events import RunLog
 from orchestrator import run_office
@@ -39,6 +49,7 @@ MAX_REQUEST_CHARS = 4000
 MAX_EVENTS = 5000
 
 app = FastAPI()
+BOARD = {"disk": True}              # cho phép dựng bảng từ logs/ khi EVENTS trống
 EVENTS = []                      # chỉ giữ MAX_EVENTS sự kiện mới nhất
 BASE = {"n": 0}                  # số sự kiện đã bị bỏ, để chỉ số "since" của giao diện vẫn đúng
 EV_LOCK = threading.Lock()
@@ -46,12 +57,15 @@ RUN_LOCK = threading.Lock()      # khóa thật sự: hai yêu cầu sát nhau k
 STATE = {"running": False}
 QUEUE = []                       # việc xếp hàng chờ khi văn phòng đang bận
 MAX_QUEUE = 10
+PRIORITIES = ("low", "medium", "high", "critical")
+PRIO = {}                        # request -> mức ưu tiên, lấy ra khi lượt chạy bắt đầu
 Q_SEQ = {"n": 0}                 # mã tăng dần cho mỗi việc xếp hàng
 
 
 class Job(BaseModel):
     request: str
     files: List[str] = []
+    priority: str = "medium"      # low | medium | high | critical, hiện trên bảng việc
 
 
 class Upload(BaseModel):
@@ -75,7 +89,7 @@ async def guard(request: Request, call_next):
 
 
 def _page() -> HTMLResponse:
-    html = (HERE / "index.html").read_text(encoding="utf-8")
+    html = (HERE / "web" / "index.html").read_text(encoding="utf-8")
     inject = ("<script>(function(){var T=" + repr(TOKEN) + ",f=window.fetch;"
               "window.fetch=function(u,o){o=o||{};if(typeof u==='string'&&u.indexOf('/api/')===0){"
               "o.headers=Object.assign({},o.headers||{},{'X-Office-Token':T})}return f.call(this,u,o)}})();</script>")
@@ -97,6 +111,16 @@ def office3d():
 def agents():
     return [{"key": k, "name": v["name"], "person": v.get("person", v["name"]), "emoji": v["emoji"],
              "kind": KIND.get(k)} for k, v in AGENTS.items()]
+
+
+@app.get("/api/skills")
+def skills_list():
+    """Các bộ kỹ năng đã cài trong skills/ (cài bằng: python install_skills.py)."""
+    try:
+        rows = skills.summary()
+        return {"installed": sum(r["count"] for r in rows), "on": skills.ON, "sources": rows}
+    except Exception as e:
+        return JSONResponse({"error": f"Không đọc được kỹ năng: {e}"}, status_code=500)
 
 
 @app.post("/api/upload")
@@ -157,6 +181,8 @@ def worker(req: str, files: List[str], plan=None):
                           result=(data.get("result") or data.get("msg") or "")[:4000])
 
     def on_event(type_, **data):
+        if type_ == "start":
+            data["priority"] = PRIO.pop(req, "medium")
         ev = log.emit(type_, **data)
         _push(ev)
         try:
@@ -198,6 +224,7 @@ def run(job: Job):
     if len(request) > MAX_REQUEST_CHARS:
         return JSONResponse({"error": f"Yêu cầu quá dài (tối đa {MAX_REQUEST_CHARS} ký tự)"}, status_code=413)
     files = [Path(f).name for f in job.files][:10]
+    PRIO[request] = job.priority if job.priority in PRIORITIES else "medium"
     with RUN_LOCK:
         if STATE["running"]:
             if len(QUEUE) >= MAX_QUEUE:
@@ -325,9 +352,145 @@ def queue_clear():
 def _ver() -> str:
     """Phiên bản giao diện: đổi khi server khởi động lại hoặc index.html bị sửa. Trang thấy đổi thì tự tải lại."""
     try:
-        return f"{BOOT}-{(HERE / 'index.html').stat().st_mtime_ns}"
+        return f"{BOOT}-{(HERE / 'web' / 'index.html').stat().st_mtime_ns}"
     except OSError:
         return BOOT
+
+
+@app.get("/api/tokens")
+def tokens():
+    return llm.usage_by()
+
+
+@app.post("/api/pr/{key}")
+def open_pr(key: str):
+    """Phím [O] trên giao diện 3D: đưa file agent này đã ghi trong lượt chạy gần nhất vào worktree riêng, commit, push, mở PR."""
+    if key not in AGENTS:
+        return JSONResponse({"error": "Không có agent này"}, status_code=404)
+    with EV_LOCK:
+        ev = list(EVENTS)
+    start = 0
+    for i in range(len(ev) - 1, -1, -1):
+        if ev[i].get("type") == "start":
+            start = i
+            break
+    files = []
+    for e in ev[start:]:
+        if e.get("type") == "tool" and e.get("agent") == key and e.get("ok") \
+           and e.get("name") in ("write_file", "edit_file", "write_report") and e.get("target") \
+           and e["target"] not in files:
+            files.append(e["target"])
+    return worktree.open_pr(key, files)
+
+
+
+# ------------------------------------------------------------------ Bảng việc theo quy trình
+@app.get("/static/{name}")
+def static_file(name: str):
+    p = HERE / "web" / "static" / Path(name).name          # chỉ phục vụ file nằm thẳng trong static/
+    if not p.is_file():
+        return JSONResponse({"error": "Không có file"}, status_code=404)
+    return FileResponse(p, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/board")
+def board():
+    with EV_LOCK:
+        ev = list(EVENTS)
+    if not ev and BOARD["disk"]:
+        ev = _last_run_from_disk()          # server vừa khởi động lại: dựng lại bảng từ lượt chạy gần nhất trong logs/
+    return workflow.build_board(ev, STATE["running"])
+
+
+_SECRET = (".env*", "*.pem", "*.key", "*.pfx", "id_rsa*", "*credentials*", "*secret*")
+_LINK = re.compile(r"<link\b[^>]*\brel=[\"']stylesheet[\"'][^>]*>", re.I)
+_SCRIPT = re.compile(r"<script\b[^>]*\bsrc=[\"']([^\"']+)[\"'][^>]*>\s*</script>", re.I)
+_HREF = re.compile(r"\bhref=[\"']([^\"']+)[\"']", re.I)
+
+
+def _local_text(base: Path, ref: str):
+    """Nội dung file tương đối nằm trong workspace, hoặc None (link ngoài, vượt thư mục, quá lớn)."""
+    if re.match(r"^(?:[a-z][a-z0-9+.-]*:|//)", ref, re.I):
+        return None
+    q = (base / ref.split("?")[0].split("#")[0]).resolve()
+    try:
+        fs_tools._safe(q.relative_to(ROOT_DIR).as_posix())       # cùng luật bảo vệ với công cụ của agent
+    except ValueError:
+        return None
+    if not q.is_file() or q.stat().st_size > 400_000:
+        return None
+    try:
+        return q.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _inline_assets(html: str, base: Path) -> str:
+    """Nhúng css/js tương đối vào trang để chạy thử trong khung cách ly (khung không tải được file ngoài)."""
+    def css(m):
+        h = _HREF.search(m.group(0))
+        t = _local_text(base, h.group(1)) if h else None
+        return f"<style>{t}</style>" if t is not None else m.group(0)
+
+    def js(m):
+        t = _local_text(base, m.group(1))
+        return "<script>" + t.replace("</script", "<\\/script") + "</script>" if t is not None else m.group(0)
+
+    return _SCRIPT.sub(js, _LINK.sub(css, html))
+
+
+@app.get("/api/file")
+def read_product(path: str, bundle: bool = False):
+    """Đọc file sản phẩm agent đã tạo. Dùng đúng luật đường dẫn của fs_tools (agent ghi được ở đâu thì xem được ở đó,
+    trừ thư mục bảo vệ như .env, .git, logs, data). Chỉ file văn bản."""
+    try:
+        p = fs_tools._safe(path)
+    except (OSError, ValueError) as e:
+        return JSONResponse({"error": str(e) or "Đường dẫn không hợp lệ"}, status_code=403)
+    if not p.is_file():
+        return JSONResponse({"error": "File không còn tồn tại (có thể đã bị xóa hoặc đổi tên)"}, status_code=404)
+    if any(fnmatch.fnmatch(part.lower(), g) for part in p.relative_to(ROOT_DIR).parts for g in _SECRET):
+        return JSONResponse({"error": "File nhạy cảm, không hiển thị"}, status_code=403)
+    if p.stat().st_size > 400_000:
+        return JSONResponse({"error": "File quá lớn để xem trên giao diện"}, status_code=413)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return JSONResponse({"error": "Không phải file văn bản"}, status_code=415)
+    if bundle and p.suffix.lower() in (".html", ".htm"):
+        text = _inline_assets(text, p.parent)
+    return {"path": p.relative_to(ROOT_DIR).as_posix(), "name": p.name, "size": p.stat().st_size, "text": text}
+
+
+class RunFile(BaseModel):
+    path: str
+
+
+@app.post("/api/run_file")
+def run_product(j: RunFile):
+    """Nút 'Chạy' trên giao diện: chạy một file .py agent đã tạo bằng đúng hàm run_python (tối đa 30 giây,
+    lọc biến bí mật, chặn mạng/subprocess, tự hoàn tác thay đổi file). Không chạy khi agent đang làm việc,
+    vì bước hoàn tác của run_python có thể xóa nhầm file agent vừa ghi."""
+    if STATE["running"]:
+        return JSONResponse({"error": "Agent đang làm việc, chạy thử sau khi xong"}, status_code=409)
+    try:
+        p = fs_tools._safe(j.path)
+    except (OSError, ValueError) as e:
+        return JSONResponse({"error": str(e) or "Đường dẫn không hợp lệ"}, status_code=403)
+    rel = p.relative_to(ROOT_DIR).as_posix()
+    out = fs_tools.run_python.__wrapped__(rel)         # bản không phát sự kiện, không gắn vào lượt chạy cũ
+    return {"path": rel, "output": out}
+
+
+@app.post("/api/board/reset")
+def board_reset():
+    if STATE["running"]:
+        return JSONResponse({"error": "Đang chạy, đợi xong rồi đặt lại"}, status_code=409)
+    with EV_LOCK:
+        BASE["n"] += len(EVENTS)
+        EVENTS.clear()
+    BOARD["disk"] = False                    # đã đặt lại thì không nạp lại lượt cũ từ đĩa
+    return {"ok": True}
 
 
 @app.get("/api/events")

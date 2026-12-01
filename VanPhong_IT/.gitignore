@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.backups/
+.trash/
+.env
+data/
+logs/
+uploads/
+workspace/*
+!workspace/.gitkeep
+skills/*
+!skills/.gitkeep
